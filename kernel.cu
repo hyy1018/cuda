@@ -93,10 +93,9 @@ void eliminate_row(double* A, int m, int n, int k, int i) {
 	}
 }
 
-double gaussian_serial(double* A, double* x, int n) {
+void forward_elimination(double* A, int n) {
 
 	int m = n + 1;
-	double time = wall_time();
 
 	for (int k = 0; k < n; k++) {
 
@@ -118,6 +117,11 @@ double gaussian_serial(double* A, double* x, int n) {
 			eliminate_row(A, m, n, k, i);
 		}
 	}
+}
+
+void back_substitution(double* A, double* x, int n) {
+
+	int m = n + 1;
 
 	for (int k = n - 1; k >= 0; k--) {
 		x[k] = A[k * m + n] / A[k * m + k];
@@ -125,6 +129,14 @@ double gaussian_serial(double* A, double* x, int n) {
 			A[i * m + n] -= A[i * m + k] * x[k];
 		}
 	}
+}
+
+double gaussian_serial(double* A, double* x, int n) {
+
+	double time = wall_time();
+
+	forward_elimination(A, n);
+	back_substitution(A, x, n);
 
 	time = wall_time() - time;
 	return time;
@@ -338,8 +350,107 @@ double gaussian_cuda(double* A, double* x, int n, int version, int bs, double* k
 
 ////// main
 
+constexpr int LINE_WIDTH = 112;
+constexpr int DEMO_N = 4;
+constexpr double TOLERANCE = 1e-6;
+
 const char* version_names[] = { "CUDA row per thread", "CUDA 2D grid", "CUDA 2D shared mem" };
 int num_versions = 3;
+
+FILE* csv = nullptr;
+cudaDeviceProp prop;
+
+struct Summary {
+	int total_checks;
+	int passed_checks;
+	double best_size_speedup;
+	const char* best_size_version;
+	int best_size_n;
+	double best_scal_speedup;
+	const char* best_scal_version;
+	int best_scal_block;
+};
+
+void print_line(char c) {
+
+	for (int i = 0; i < LINE_WIDTH; i++) putchar(c);
+	putchar('\n');
+}
+
+void print_center(const char* text) {
+
+	int pad = (LINE_WIDTH - (int)strlen(text)) / 2;
+	if (pad < 0) pad = 0;
+	printf("%*s%s\n", pad, "", text);
+}
+
+void print_title(const char* text) {
+
+	printf("\n");
+	print_line('=');
+	print_center(text);
+	print_line('=');
+}
+
+void print_subtitle(const char* text) {
+
+	printf("\n %s\n", text);
+	print_line('-');
+}
+
+void print_progress(const char* text) {
+
+	printf(" Running %-40s\r", text);
+	fflush(stdout);
+}
+
+const char* pass_fail(double error) {
+	return error < TOLERANCE ? "PASS" : "FAIL";
+}
+
+void record_check(Summary& sum, double error) {
+
+	sum.total_checks++;
+	if (error < TOLERANCE) sum.passed_checks++;
+}
+
+void print_equations(double* A, int n) {
+
+	int m = n + 1;
+
+	for (int i = 0; i < n; i++) {
+		printf("   ");
+		for (int j = 0; j < n; j++) {
+			double v = A[i * m + j];
+			if (j == 0) printf("%8.3f x%d", v, j + 1);
+			else printf("  %c %7.3f x%d", v < 0 ? '-' : '+', fabs(v), j + 1);
+		}
+		printf("  = %9.3f\n", A[i * m + n]);
+	}
+}
+
+void print_matrix(double* A, int n) {
+
+	int m = n + 1;
+
+	for (int i = 0; i < n; i++) {
+		printf("   [");
+		for (int j = 0; j < n; j++) {
+			double v = A[i * m + j];
+			printf(" %9.3f", fabs(v) < 1e-12 ? 0.0 : v);
+		}
+		printf("   | %10.3f ]\n", A[i * m + n]);
+	}
+}
+
+void print_solution(const char* name, double* x, double* x_true, int n, bool show_check) {
+
+	printf("   %-24s x = [", name);
+	for (int i = 0; i < n; i++) printf(" %10.6f", x[i]);
+	printf(" ]");
+	if (show_check) printf("   %s", pass_fail(max_difference(x, x_true, n)));
+	printf("\n");
+}
 
 double run_serial(double* A_orig, double* A, double* x, int n) {
 
@@ -365,42 +476,85 @@ double run_cuda(int v, double* A_orig, double* x, int n, int bs, double* kernel_
 	return total / NUM_RUNS;
 }
 
-int main() {
+void block_label(char* buffer, size_t size, int v, int bs) {
 
-	int num_sizes = sizeof(matrix_sizes) / sizeof(matrix_sizes[0]);
-	int num_blocks = sizeof(block_sizes) / sizeof(block_sizes[0]);
+	if (v == 0) sprintf_s(buffer, size, "%d", bs * bs);
+	else sprintf_s(buffer, size, "%dx%d", bs, bs);
+}
 
-	cudaDeviceProp prop;
-	check(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
-	check(cudaFree(0), "CUDA init");
+void warm_up() {
 
-	FILE* csv = nullptr;
-	fopen_s(&csv, "results_cuda.csv", "w");
-	if (csv) fprintf(csv, "test,n,version,block,total_time,kernel_time,transfer_time,speedup,max_diff_vs_serial,residual\n");
+	int n = DEMO_N;
+	double* A_warm = new double[(size_t)n * (n + 1)];
+	double* x_warm = new double[n];
+	double* x_true = new double[n];
+	double kt;
 
-	printf("==========================================================================================\n");
-	printf("  Gaussian Elimination with Partial Pivoting : Sequential vs CUDA\n");
-	printf("  GPU = %s, compute %d.%d, %d SMs, %.1f GB memory\n",
-		prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / 1073741824.0);
-	printf("  Average of %d runs, GPU time includes CPU <-> GPU transfer\n", NUM_RUNS);
-	printf("==========================================================================================\n");
-
-	{
-		int n = matrix_sizes[0];
-		double* A_warm = new double[(size_t)n * (n + 1)];
-		double* x_warm = new double[n];
-		double* x_true = new double[n];
-		double kt;
-		generate_system(A_warm, x_true, n);
-		for (int v = 0; v < num_versions; v++) {
-			gaussian_cuda(A_warm, x_warm, n, v, DEFAULT_BLOCK, &kt);
-		}
-		delete[] A_warm;
-		delete[] x_warm;
-		delete[] x_true;
+	generate_system(A_warm, x_true, n);
+	for (int v = 0; v < num_versions; v++) {
+		gaussian_cuda(A_warm, x_warm, n, v, DEFAULT_BLOCK, &kt);
 	}
 
-	printf("\n[Test 1] Different matrix sizes, block = %d x %d\n", DEFAULT_BLOCK, DEFAULT_BLOCK);
+	delete[] A_warm;
+	delete[] x_warm;
+	delete[] x_true;
+}
+
+void run_demo(Summary& sum) {
+
+	int n = DEMO_N;
+	size_t elems = (size_t)n * (n + 1);
+
+	double* A_orig = new double[elems];
+	double* A = new double[elems];
+	double* x_true = new double[n];
+	double* x_serial = new double[n];
+	double* x_gpu = new double[n];
+	double kt;
+
+	generate_system(A_orig, x_true, n);
+
+	print_title("PART 1 : SMALL EXAMPLE (4 x 4 SYSTEM OF LINEAR EQUATIONS)");
+
+	printf("\n Solve the following system of linear equations:\n\n");
+	print_equations(A_orig, n);
+
+	print_subtitle("Augmented matrix [ A | b ]");
+	print_matrix(A_orig, n);
+
+	memcpy(A, A_orig, elems * sizeof(double));
+	forward_elimination(A, n);
+
+	print_subtitle("After forward elimination with partial pivoting (upper triangular matrix)");
+	print_matrix(A, n);
+
+	back_substitution(A, x_serial, n);
+
+	print_subtitle("Solution after back substitution");
+	print_solution("Exact solution", x_true, x_true, n, false);
+	print_solution("Sequential", x_serial, x_true, n, true);
+	record_check(sum, max_difference(x_serial, x_true, n));
+
+	for (int v = 0; v < num_versions; v++) {
+		gaussian_cuda(A_orig, x_gpu, n, v, DEFAULT_BLOCK, &kt);
+		print_solution(version_names[v], x_gpu, x_true, n, true);
+		record_check(sum, max_difference(x_gpu, x_true, n));
+	}
+
+	delete[] A_orig;
+	delete[] A;
+	delete[] x_true;
+	delete[] x_serial;
+	delete[] x_gpu;
+}
+
+void run_size_test(Summary& sum) {
+
+	int num_sizes = sizeof(matrix_sizes) / sizeof(matrix_sizes[0]);
+
+	char title[128];
+	sprintf_s(title, "PART 2 : PERFORMANCE TEST - DIFFERENT MATRIX SIZES (BLOCK %d x %d)", DEFAULT_BLOCK, DEFAULT_BLOCK);
+	print_title(title);
 
 	for (int s = 0; s < num_sizes; s++) {
 
@@ -414,31 +568,49 @@ int main() {
 		double* x_gpu = new double[n];
 
 		generate_system(A_orig, x_true, n);
+
+		char subtitle[64];
+		sprintf_s(subtitle, "Matrix size : %d x %d", n, n);
+		print_subtitle(subtitle);
+		printf(" %-22s %7s %11s %11s %12s %9s %11s %11s %7s\n",
+			"Version", "Block", "Total (s)", "Kernel (s)", "Transfer (s)", "Speedup", "Max error", "Residual", "Check");
+		print_line('-');
+
+		print_progress("Sequential ...");
 		double ts = run_serial(A_orig, A, x_serial, n);
+		double err = max_difference(x_serial, x_true, n);
+		double res = residual(A_orig, x_serial, n);
 
-		printf("\n------------------------------------------------------------------------------------------\n");
-		printf(" n = %d\n", n);
-		printf("------------------------------------------------------------------------------------------\n");
-		printf(" %-22s %7s %12s %12s %12s %9s %14s %11s\n",
-			"Version", "Block", "Total (s)", "Kernel (s)", "Transfer (s)", "Speedup", "Diff vs serial", "Residual");
-		printf(" %-22s %7s %12.6f %12s %12s %9s %14s %11.3e\n",
-			"Sequential", "-", ts, "-", "-", "1.000", "-", residual(A_orig, x_serial, n));
-		printf("   (error vs exact solution = %.3e)\n", max_difference(x_serial, x_true, n));
+		printf(" %-22s %7s %11.6f %11s %12s %9s %11.3e %11.3e %7s\n",
+			"Sequential", "-", ts, "-", "-", "1.000", err, res, pass_fail(err));
+		record_check(sum, err);
 
-		if (csv) fprintf(csv, "size,%d,Sequential,0,%f,%f,0,1,0,%e\n", n, ts, ts, residual(A_orig, x_serial, n));
+		if (csv) fprintf(csv, "size,%d,Sequential,0,%f,%f,0,1,%e,%e\n", n, ts, ts, err, res);
 
 		for (int v = 0; v < num_versions; v++) {
+
+			char progress[64];
+			sprintf_s(progress, "%s ...", version_names[v]);
+			print_progress(progress);
 
 			double kernel_t;
 			double tp = run_cuda(v, A_orig, x_gpu, n, DEFAULT_BLOCK, &kernel_t);
 			double S = ts / tp;
 			double diff = max_difference(x_serial, x_gpu, n);
-			double res = residual(A_orig, x_gpu, n);
-			char block_str[16];
-			sprintf_s(block_str, "%dx%d", DEFAULT_BLOCK, DEFAULT_BLOCK);
+			res = residual(A_orig, x_gpu, n);
 
-			printf(" %-22s %7s %12.6f %12.6f %12.6f %9.3f %14.3e %11.3e\n",
-				version_names[v], v == 0 ? "256" : block_str, tp, kernel_t, tp - kernel_t, S, diff, res);
+			char block_str[16];
+			block_label(block_str, sizeof(block_str), v, DEFAULT_BLOCK);
+
+			printf(" %-22s %7s %11.6f %11.6f %12.6f %9.3f %11.3e %11.3e %7s\n",
+				version_names[v], block_str, tp, kernel_t, tp - kernel_t, S, diff, res, pass_fail(diff));
+			record_check(sum, diff);
+
+			if (S > sum.best_size_speedup) {
+				sum.best_size_speedup = S;
+				sum.best_size_version = version_names[v];
+				sum.best_size_n = n;
+			}
 
 			if (csv) fprintf(csv, "size,%d,%s,%d,%f,%f,%f,%f,%e,%e\n",
 				n, version_names[v], DEFAULT_BLOCK * DEFAULT_BLOCK, tp, kernel_t, tp - kernel_t, S, diff, res);
@@ -451,6 +623,12 @@ int main() {
 		delete[] x_gpu;
 	}
 
+	printf("\n Total = kernel + CPU <-> GPU transfer. Max error : Sequential vs exact solution, CUDA versions vs Sequential.\n");
+}
+
+void run_scalability_test(Summary& sum) {
+
+	int num_blocks = sizeof(block_sizes) / sizeof(block_sizes[0]);
 	int n = SCALABILITY_N;
 	size_t elems = (size_t)n * (n + 1);
 
@@ -461,38 +639,52 @@ int main() {
 	double* x_gpu = new double[n];
 
 	generate_system(A_orig, x_true, n);
-	double ts = run_serial(A_orig, A, x_serial, n);
 
-	printf("\n\n[Test 2] Scalability: n = %d, different threads per block (sequential time = %.6f s)\n", n, ts);
-	printf("------------------------------------------------------------------------------------------\n");
-	printf(" %-22s %7s %9s %12s %12s %9s %14s\n",
-		"Version", "Block", "Threads", "Total (s)", "Kernel (s)", "Speedup", "Diff vs serial");
+	char title[128];
+	sprintf_s(title, "PART 3 : SCALABILITY TEST - DIFFERENT THREADS PER BLOCK (n = %d)", n);
+	print_title(title);
+
+	print_progress("Sequential ...");
+	double ts = run_serial(A_orig, A, x_serial, n);
+	printf(" Sequential time (baseline) : %.6f s%40s\n", ts, "");
 
 	for (int v = 0; v < num_versions; v++) {
+
+		char subtitle[64];
+		sprintf_s(subtitle, "Version : %s", version_names[v]);
+		print_subtitle(subtitle);
+		printf(" %-22s %7s %9s %11s %11s %9s %11s %7s\n",
+			"Version", "Block", "Threads", "Total (s)", "Kernel (s)", "Speedup", "Max error", "Check");
+		print_line('-');
+
 		for (int b = 0; b < num_blocks; b++) {
 
 			int bs = block_sizes[b];
+			char block_str[16];
+			block_label(block_str, sizeof(block_str), v, bs);
+
+			char progress[64];
+			sprintf_s(progress, "%s with block %s ...", version_names[v], block_str);
+			print_progress(progress);
+
 			double kernel_t;
 			double tp = run_cuda(v, A_orig, x_gpu, n, bs, &kernel_t);
 			double S = ts / tp;
 			double diff = max_difference(x_serial, x_gpu, n);
-			char block_str[16];
 
-			if (v == 0) sprintf_s(block_str, "%d", bs * bs);
-			else sprintf_s(block_str, "%dx%d", bs, bs);
+			printf(" %-22s %7s %9d %11.6f %11.6f %9.3f %11.3e %7s\n",
+				version_names[v], block_str, bs * bs, tp, kernel_t, S, diff, pass_fail(diff));
+			record_check(sum, diff);
 
-			printf(" %-22s %7s %9d %12.6f %12.6f %9.3f %14.3e\n",
-				version_names[v], block_str, bs * bs, tp, kernel_t, S, diff);
+			if (S > sum.best_scal_speedup) {
+				sum.best_scal_speedup = S;
+				sum.best_scal_version = version_names[v];
+				sum.best_scal_block = bs;
+			}
 
 			if (csv) fprintf(csv, "block,%d,%s,%d,%f,%f,%f,%f,%e,%e\n",
 				n, version_names[v], bs * bs, tp, kernel_t, tp - kernel_t, S, diff, residual(A_orig, x_gpu, n));
 		}
-		printf("\n");
-	}
-
-	if (csv) {
-		fclose(csv);
-		printf("Results saved to results_cuda.csv\n");
 	}
 
 	delete[] A_orig;
@@ -500,6 +692,119 @@ int main() {
 	delete[] x_true;
 	delete[] x_serial;
 	delete[] x_gpu;
+}
+
+void print_summary(Summary& sum, double total_time) {
+
+	print_title("SUMMARY");
+
+	printf("\n   %-32s : %.3fx  (%s, n = %d, block %d x %d)\n",
+		"Highest speedup (Part 2)", sum.best_size_speedup, sum.best_size_version, sum.best_size_n, DEFAULT_BLOCK, DEFAULT_BLOCK);
+	printf("   %-32s : %d x %d = %d threads  (%s, n = %d, speedup %.3fx)\n",
+		"Best block size (Part 3)", sum.best_scal_block, sum.best_scal_block, sum.best_scal_block * sum.best_scal_block,
+		sum.best_scal_version, SCALABILITY_N, sum.best_scal_speedup);
+	printf("   %-32s : %s  (%d / %d results correct)\n",
+		"Verification", sum.passed_checks == sum.total_checks ? "ALL PASS" : "SOME FAILED",
+		sum.passed_checks, sum.total_checks);
+	printf("   %-32s : results_cuda.csv\n", "Results saved to");
+	printf("   %-32s : %.1f s\n", "Total running time", total_time);
+
+	print_title("COMPUTATION COMPLETED");
+}
+
+void run_gaussian_cuda() {
+
+	Summary sum = { 0, 0, 0.0, "-", 0, 0.0, "-", 0 };
+	double start = wall_time();
+
+	fopen_s(&csv, "results_cuda.csv", "w");
+	if (csv) fprintf(csv, "test,n,version,block,total_time,kernel_time,transfer_time,speedup,max_error,residual\n");
+
+	warm_up();
+	run_demo(sum);
+	run_size_test(sum);
+	run_scalability_test(sum);
+
+	if (csv) {
+		fclose(csv);
+		csv = nullptr;
+	}
+
+	print_summary(sum, wall_time() - start);
+}
+
+void print_banner() {
+
+	int num_sizes = sizeof(matrix_sizes) / sizeof(matrix_sizes[0]);
+
+	printf("\n");
+	print_line('=');
+	print_center("GAUSSIAN ELIMINATION SYSTEM");
+	print_center("Sequential vs CUDA  |  Gaussian Elimination with Partial Pivoting");
+	print_line('=');
+
+	printf(" System information\n");
+	printf("   %-22s : %s\n", "GPU", prop.name);
+	printf("   %-22s : %d.%d\n", "Compute capability", prop.major, prop.minor);
+	printf("   %-22s : %d\n", "Multiprocessors (SM)", prop.multiProcessorCount);
+	printf("   %-22s : %.1f GB\n", "GPU memory", prop.totalGlobalMem / 1073741824.0);
+	printf("   %-22s :", "Matrix sizes");
+	for (int s = 0; s < num_sizes; s++) printf(" %d", matrix_sizes[s]);
+	printf("\n");
+	printf("   %-22s : %d (average time is reported)\n", "Runs per result", NUM_RUNS);
+	print_line('=');
+}
+
+int show_menu() {
+
+	int choice = 0;
+
+	printf("\n");
+	print_line('-');
+	print_center("MAIN MENU");
+	print_line('-');
+	printf("   [1] START GAUSSIAN WITH CUDA\n");
+	printf("   [2] END\n");
+	print_line('-');
+	printf(" Enter your choice: ");
+	fflush(stdout);
+
+	int result = scanf_s("%d", &choice);
+
+	if (result == EOF) {
+		return 2;
+	}
+	if (result != 1) {
+		int c;
+		while ((c = getchar()) != '\n' && c != EOF);
+		return 0;
+	}
+	return choice;
+}
+
+int main() {
+
+	int choice = 0;
+
+	check(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+	check(cudaFree(0), "CUDA init");
+
+	print_banner();
+
+	do {
+		choice = show_menu();
+
+		if (choice == 1) {
+			run_gaussian_cuda();
+		}
+		else if (choice == 2) {
+			print_title("PROGRAM ENDED");
+		}
+		else {
+			printf(" Invalid choice, please enter 1 or 2.\n");
+		}
+
+	} while (choice != 2);
 
 	return 0;
 }
